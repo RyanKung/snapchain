@@ -18,6 +18,7 @@ use aws_sdk_s3::Client;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use itertools::Itertools;
+use md5;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read};
@@ -336,20 +337,47 @@ pub async fn download_snapshots(
                 String::new()
             };
 
-            info!(
-                "Downloading zipped snapshot chunk {} for shard {} ({}/{} chunks in shard) {}",
-                chunk,
-                shard_id,
-                chunk_index + 1,
-                metadata_json.chunks.len(),
-                eta_str
-            );
             let download_path = format!(
                 "{}/{}/{}",
                 snapshot_config.snapshot_download_url, base_path, chunk
             );
 
             let filename = format!("{}/shard-{}/{}", snapshot_dir, shard_id, chunk);
+
+            // Check if file already exists and is valid (resumable download support)
+            match verify_local_file(&filename, &download_path).await {
+                Ok(true) => {
+                    // File is already downloaded and verified, skip download
+                    info!(
+                        "Skipping already verified chunk {} for shard {} ({}/{} chunks)",
+                        chunk,
+                        shard_id,
+                        chunk_index + 1,
+                        metadata_json.chunks.len()
+                    );
+                    main_pb.inc(1);
+                    local_chunks.push(filename);
+                    continue;
+                }
+                Ok(false) => {
+                    // File needs to be downloaded or re-downloaded
+                    info!(
+                        "Downloading chunk {} for shard {} ({}/{} chunks in shard) {}",
+                        chunk,
+                        shard_id,
+                        chunk_index + 1,
+                        metadata_json.chunks.len(),
+                        eta_str
+                    );
+                }
+                Err(e) => {
+                    // Error verifying local file, will re-download
+                    warn!(
+                        "Failed to verify local file {}: {}, will re-download",
+                        filename, e
+                    );
+                }
+            }
 
             // Set up individual progress bar for this chunk (only if TTY available)
             let chunk_pb = if use_progress_bars {
@@ -429,6 +457,114 @@ pub async fn download_snapshots(
     Ok(())
 }
 
+/// Compute MD5 hash of a local file
+async fn compute_file_md5(filename: &str) -> Result<String, SnapshotError> {
+    let mut file = tokio::fs::File::open(filename).await?;
+    let mut hasher = md5::Context::new();
+    let mut buffer = vec![0u8; 8192]; // 8KB buffer for streaming
+    
+    loop {
+        let n = file.read(&mut buffer).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.consume(&buffer[..n]);
+    }
+    
+    Ok(format!("{:x}", hasher.compute()))
+}
+
+/// Verify if a local file matches the remote file (by checking size and MD5 via HEAD request)
+/// Returns Ok(true) if the file is valid and doesn't need re-downloading
+async fn verify_local_file(filename: &str, remote_url: &str) -> Result<bool, SnapshotError> {
+    // Check if local file exists
+    let local_metadata = match tokio::fs::metadata(filename).await {
+        Ok(m) => m,
+        Err(_) => return Ok(false), // File doesn't exist, need to download
+    };
+    
+    // Send HEAD request to get remote file info
+    let client = reqwest::Client::new();
+    let response = match client.head(remote_url).send().await {
+        Ok(r) => match r.error_for_status() {
+            Ok(resp) => resp,
+            Err(e) => {
+                warn!("HEAD request failed for {}: {}", remote_url, e);
+                return Ok(false);
+            }
+        },
+        Err(e) => {
+            warn!("Failed to connect to {}: {}", remote_url, e);
+            return Ok(false);
+        }
+    };
+    
+    // Get remote file size
+    let remote_size = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    
+    // Compare file sizes first (quick check)
+    if let Some(remote_size) = remote_size {
+        if local_metadata.len() != remote_size {
+            info!(
+                "Size mismatch for {}: local={} bytes, remote={} bytes",
+                filename,
+                local_metadata.len(),
+                remote_size
+            );
+            return Ok(false);
+        }
+    } else {
+        // Can't verify size, assume need to re-download
+        return Ok(false);
+    }
+    
+    // Get ETag (which is MD5 for simple uploads in S3/R2)
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim_matches('"'));
+    
+    // Verify MD5 if ETag is available
+    if let Some(etag_val) = etag {
+        // Compute local file MD5
+        match compute_file_md5(filename).await {
+            Ok(local_md5) => {
+                if local_md5 == etag_val {
+                    info!(
+                        "✓ File {} already verified (MD5: {})",
+                        filename.split('/').last().unwrap_or(filename),
+                        local_md5
+                    );
+                    return Ok(true);
+                } else {
+                    info!(
+                        "MD5 mismatch for {}: local={}, remote={}",
+                        filename, local_md5, etag_val
+                    );
+                    return Ok(false);
+                }
+            }
+            Err(e) => {
+                warn!("Failed to compute MD5 for {}: {}", filename, e);
+                return Ok(false);
+            }
+        }
+    }
+    
+    // No ETag available, but size matches - assume valid
+    info!(
+        "File {} size matches ({} bytes), assuming valid (no ETag available)",
+        filename.split('/').last().unwrap_or(filename),
+        local_metadata.len()
+    );
+    Ok(true)
+}
+
 async fn download_file(
     url: &str,
     filename: &str,
@@ -437,18 +573,36 @@ async fn download_file(
     use_progress_bars: bool,
     global_start: SystemTime,
 ) -> Result<(), SnapshotError> {
+    // Create parent directory if needed
+    if let Some(parent) = std::path::Path::new(filename).parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    
     let mut file = BufWriter::new(tokio::fs::File::create(filename).await?);
     let download_response = reqwest::get(url).await?.error_for_status()?;
     let content_length = download_response.content_length();
+
+    // Get ETag from response headers (this is MD5 for simple S3/R2 uploads)
+    let etag = download_response
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim_matches('"').to_string());
+    
+    if let Some(ref etag_val) = etag {
+        info!("ETag: {} (will verify as MD5)", etag_val);
+    }
 
     // Configure the progress bar for the current chunk
     if let Some(length) = content_length {
         chunk_pb.set_length(length);
         if !use_progress_bars {
+            let verify_msg = if etag.is_some() { " [MD5 verification enabled]" } else { "" };
             info!(
-                "Starting download of {} ({} bytes)",
+                "Starting download of {} ({} bytes){}",
                 filename.split('/').last().unwrap_or(filename),
-                length
+                length,
+                verify_msg
             );
         }
     }
@@ -460,10 +614,22 @@ async fn download_file(
     );
     chunk_pb.set_message(filename.split('/').last().unwrap_or(filename).to_string());
 
+    // Stream download and compute MD5 simultaneously
     let mut byte_stream = download_response.bytes_stream();
+    let mut hasher = if etag.is_some() {
+        Some(md5::Context::new())
+    } else {
+        None
+    };
 
     while let Some(piece) = byte_stream.next().await {
         let chunk = piece?;
+        
+        // Update MD5 hash
+        if let Some(ref mut h) = hasher {
+            h.consume(&chunk);
+        }
+        
         file.write_all(&chunk).await?;
         let chunk_len = chunk.len() as u64;
 
@@ -472,22 +638,50 @@ async fn download_file(
     }
     file.flush().await?;
 
-    // File integrity check
+    // Verify file size
     let file_size = tokio::fs::metadata(filename).await?.len();
     if let Some(content_length) = content_length {
         if file_size != content_length {
             return Err(SnapshotError::IoError(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Downloaded file size {} does not match content length {}",
-                    file_size, content_length
+                    "File size mismatch for {}: expected {} bytes, got {} bytes",
+                    filename, content_length, file_size
                 ),
             )));
         }
     } else {
         warn!(
-            "Content-Length header was not present for {}. Cannot verify downloaded file size {}.",
-            url, file_size
+            "Content-Length header was not present for {}. Cannot verify file size.",
+            url
+        );
+    }
+    
+    // Verify MD5 checksum (Snapchain's ETag is always MD5 for simple uploads)
+    if let (Some(expected_etag), Some(hasher)) = (etag, hasher) {
+        let computed_md5 = format!("{:x}", hasher.compute());
+        
+        if computed_md5 != expected_etag {
+            // MD5 mismatch - delete corrupted file
+            let _ = tokio::fs::remove_file(filename).await;
+            return Err(SnapshotError::IoError(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "MD5 checksum mismatch for {}: expected {}, got {}",
+                    filename, expected_etag, computed_md5
+                ),
+            )));
+        }
+        
+        info!(
+            "✓ MD5 verified: {} for {}",
+            computed_md5,
+            filename.split('/').last().unwrap_or(filename)
+        );
+    } else {
+        info!(
+            "No ETag available for {}, skipping MD5 verification (size verified)",
+            filename.split('/').last().unwrap_or(filename)
         );
     }
 
@@ -499,7 +693,7 @@ async fn download_file(
         let total_chunks = main_pb.length().unwrap_or(0);
 
         // Calculate global ETA based on overall progress
-        let global_eta_str = if current_chunk > 0 {
+        let global_eta_str = if current_chunk > 0 && current_chunk < total_chunks {
             let global_elapsed = global_start.elapsed().unwrap_or_default().as_secs();
             let remaining_chunks = total_chunks - current_chunk;
             let global_eta_seconds = (global_elapsed * remaining_chunks) / current_chunk;
@@ -514,9 +708,7 @@ async fn download_file(
         };
 
         info!(
-            "Completed download of {} ({} bytes). Progress: {}/{} chunks ({}%){}",
-            filename.split('/').last().unwrap_or(filename),
-            file_size,
+            "Completed {}/{} chunks ({}%){}",
             current_chunk,
             total_chunks,
             if total_chunks > 0 {
