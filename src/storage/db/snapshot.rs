@@ -462,7 +462,7 @@ async fn compute_file_md5(filename: &str) -> Result<String, SnapshotError> {
     let mut file = tokio::fs::File::open(filename).await?;
     let mut hasher = md5::Context::new();
     let mut buffer = vec![0u8; 8192]; // 8KB buffer for streaming
-    
+
     loop {
         let n = file.read(&mut buffer).await?;
         if n == 0 {
@@ -470,7 +470,7 @@ async fn compute_file_md5(filename: &str) -> Result<String, SnapshotError> {
         }
         hasher.consume(&buffer[..n]);
     }
-    
+
     Ok(format!("{:x}", hasher.compute()))
 }
 
@@ -482,7 +482,7 @@ async fn verify_local_file(filename: &str, remote_url: &str) -> Result<bool, Sna
         Ok(m) => m,
         Err(_) => return Ok(false), // File doesn't exist, need to download
     };
-    
+
     // Send HEAD request to get remote file info
     let client = reqwest::Client::new();
     let response = match client.head(remote_url).send().await {
@@ -498,14 +498,14 @@ async fn verify_local_file(filename: &str, remote_url: &str) -> Result<bool, Sna
             return Ok(false);
         }
     };
-    
+
     // Get remote file size
     let remote_size = response
         .headers()
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
-    
+
     // Compare file sizes first (quick check)
     if let Some(remote_size) = remote_size {
         if local_metadata.len() != remote_size {
@@ -521,14 +521,14 @@ async fn verify_local_file(filename: &str, remote_url: &str) -> Result<bool, Sna
         // Can't verify size, assume need to re-download
         return Ok(false);
     }
-    
+
     // Get ETag (which is MD5 for simple uploads in S3/R2)
     let etag = response
         .headers()
         .get("etag")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim_matches('"'));
-    
+
     // Verify MD5 if ETag is available
     if let Some(etag_val) = etag {
         // Compute local file MD5
@@ -555,7 +555,7 @@ async fn verify_local_file(filename: &str, remote_url: &str) -> Result<bool, Sna
             }
         }
     }
-    
+
     // No ETag available, but size matches - assume valid
     info!(
         "File {} size matches ({} bytes), assuming valid (no ETag available)",
@@ -577,7 +577,7 @@ async fn download_file(
     if let Some(parent) = std::path::Path::new(filename).parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    
+
     let mut file = BufWriter::new(tokio::fs::File::create(filename).await?);
     let download_response = reqwest::get(url).await?.error_for_status()?;
     let content_length = download_response.content_length();
@@ -588,7 +588,7 @@ async fn download_file(
         .get("etag")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim_matches('"').to_string());
-    
+
     if let Some(ref etag_val) = etag {
         info!("ETag: {} (will verify as MD5)", etag_val);
     }
@@ -597,7 +597,11 @@ async fn download_file(
     if let Some(length) = content_length {
         chunk_pb.set_length(length);
         if !use_progress_bars {
-            let verify_msg = if etag.is_some() { " [MD5 verification enabled]" } else { "" };
+            let verify_msg = if etag.is_some() {
+                " [MD5 verification enabled]"
+            } else {
+                ""
+            };
             info!(
                 "Starting download of {} ({} bytes){}",
                 filename.split('/').last().unwrap_or(filename),
@@ -624,12 +628,12 @@ async fn download_file(
 
     while let Some(piece) = byte_stream.next().await {
         let chunk = piece?;
-        
+
         // Update MD5 hash
         if let Some(ref mut h) = hasher {
             h.consume(&chunk);
         }
-        
+
         file.write_all(&chunk).await?;
         let chunk_len = chunk.len() as u64;
 
@@ -656,11 +660,11 @@ async fn download_file(
             url
         );
     }
-    
+
     // Verify MD5 checksum (Snapchain's ETag is always MD5 for simple uploads)
     if let (Some(expected_etag), Some(hasher)) = (etag, hasher) {
         let computed_md5 = format!("{:x}", hasher.compute());
-        
+
         if computed_md5 != expected_etag {
             // MD5 mismatch - delete corrupted file
             let _ = tokio::fs::remove_file(filename).await;
@@ -672,7 +676,7 @@ async fn download_file(
                 ),
             )));
         }
-        
+
         info!(
             "✓ MD5 verified: {} for {}",
             computed_md5,
